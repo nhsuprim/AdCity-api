@@ -1,0 +1,822 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mongodb"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------- Enums ----------------
+
+enum UserType {
+  SUPER_ADMIN // সব permission, role লাগে না
+  STAFF // role-এর permission অনুযায়ী access
+}
+
+enum UserStatus {
+  ACTIVE
+  BLOCKED
+}
+
+enum OtpPurpose {
+  LOGIN
+  RESET_PASSWORD
+}
+
+// ---------------- Permission ----------------
+// seed script src/app/shared/permissions.ts থেকে এগুলো তৈরি/আপডেট করে
+
+model Permission {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  key         String   @unique // e.g. "STAFF_CREATE"
+  name        String // e.g. "Create staff"
+  group       String // e.g. "Staff"
+  description String?
+  roleIds     String[] @db.ObjectId
+  roles       Role[]   @relation(fields: [roleIds], references: [id])
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@map("permissions")
+}
+
+// ---------------- Role ----------------
+
+model Role {
+  id            String       @id @default(auto()) @map("_id") @db.ObjectId
+  name          String       @unique
+  description   String?
+  isSystem      Boolean      @default(false) // system role delete/edit করা যাবে না
+  permissionIds String[]     @db.ObjectId
+  permissions   Permission[] @relation(fields: [permissionIds], references: [id])
+  users         User[]
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+
+  @@map("roles")
+}
+
+// ---------------- User (Admin + Staff) ----------------
+
+model User {
+  id                String     @id @default(auto()) @map("_id") @db.ObjectId
+  name              String
+  email             String     @unique
+  phone             String?
+  password          String
+  avatar            String?
+  avatarPublicId    String?
+  type              UserType   @default(STAFF)
+  status            UserStatus @default(ACTIVE)
+  roleId            String?    @db.ObjectId
+  role              Role?      @relation(fields: [roleId], references: [id])
+  passwordChangedAt DateTime?
+  lastLoginAt       DateTime?
+  createdById       String?    @db.ObjectId
+  otps              Otp[]
+  sessions          UserSession[]
+  trustedDevices    TrustedDevice[]
+  createdAt         DateTime   @default(now())
+  updatedAt         DateTime   @updatedAt
+
+  @@index([roleId])
+  @@map("users")
+}
+
+// ---------------- OTP ----------------
+
+// প্রতিটা device/browser-এর আলাদা login — একটায় login করলে অন্যটা logout হয় না
+model UserSession {
+  id             String    @id @default(auto()) @map("_id") @db.ObjectId
+  userId         String    @db.ObjectId
+  user           User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash      String // এখনকার refresh token-এর SHA-256
+  prevTokenHash  String? // আগেরটা — একসাথে দুই tab refresh করলে কয়েক মিনিট চলে
+  prevValidUntil DateTime?
+  userAgent      String?
+  ip             String?
+  lastUsedAt     DateTime  @default(now())
+  expiresAt      DateTime // শেষ ব্যবহারের পর এত দিন — ব্যবহার করলে বাড়ে
+  createdAt      DateTime  @default(now())
+
+  @@index([userId])
+  @@map("user_sessions")
+}
+
+// OTP দিয়ে একবার login হওয়া browser — পরের বার শুধু password-এ ঢোকা যায়
+model TrustedDevice {
+  id         String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId     String   @db.ObjectId
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash  String // browser-এর device cookie-র SHA-256
+  userAgent  String?
+  ip         String?
+  lastUsedAt DateTime @default(now())
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+
+  @@unique([tokenHash, userId])
+  @@index([userId])
+  @@map("trusted_devices")
+}
+
+model Otp {
+  id        String     @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String     @db.ObjectId
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  codeHash  String
+  purpose   OtpPurpose
+  attempts  Int        @default(0)
+  expiresAt DateTime
+  createdAt DateTime   @default(now())
+
+  @@index([userId, purpose])
+  @@map("otps")
+}
+
+// ---------------- Sample Ad (নমুনা বিজ্ঞাপন) ----------------
+
+enum AdLanguage {
+  BN
+  EN
+}
+
+model SampleAd {
+  id            String     @id @default(auto()) @map("_id") @db.ObjectId
+  title         String // e.g. "বাড়ি ভাড়া"
+  slug          String     @unique // e.g. বাড়ি-ভাড়া
+  description   String // প্রতি লাইনে একটা শ্রেণীভুক্ত বিজ্ঞাপন
+  image         String?
+  imagePublicId String?
+  language      AdLanguage @default(BN)
+  sortOrder     Int        @default(0) // ছোট সংখ্যা আগে দেখাবে
+  isActive      Boolean    @default(true)
+  createdById   String?    @db.ObjectId
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+
+  @@index([language, isActive, sortOrder])
+  @@map("sample_ads")
+}
+
+// ---------------- Newspaper ----------------
+// শ্রেণীভুক্ত বিজ্ঞাপনের দাম পত্রিকা অনুযায়ী (admin panel থেকে বদলানো যায়)
+
+model Newspaper {
+  id             String            @id @default(auto()) @map("_id") @db.ObjectId
+  name           String            @unique // e.g. "প্রথম আলো"
+  baseWords      Int // প্রথম কত শব্দ — e.g. 16
+  basePrice      Float // প্রথম শব্দগুলোর মোট দাম — e.g. 750
+  extraWordPrice Float // পরবর্তী প্রতি শব্দ — e.g. 40
+  vatPercent     Float? // e.g. 15 — খালি থাকলে ভ্যাট নেই
+  maxWords       Int // সর্বোচ্চ শব্দ — e.g. 40
+  sortOrder      Int               @default(0)
+  isActive       Boolean           @default(true)
+  createdById    String?           @db.ObjectId
+  orders         ClassifiedOrder[]
+  adOrders       AdOrder[]
+  billDiscount   Float? // Bill-এ এই পত্রিকার default ছাড় (%)
+  billRates      BillRate[]
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+
+  @@index([isActive, sortOrder])
+  @@map("newspapers")
+}
+
+// ---------------- Classified Order (জমা দেওয়া শ্রেণীভুক্ত বিজ্ঞাপন) ----------------
+
+enum ClassifiedOrderStatus {
+  NEW // নতুন
+  CONFIRMED // নিশ্চিত
+  PUBLISHED // প্রকাশিত
+  CANCELLED // বাতিল
+}
+
+enum PaymentStatus {
+  UNPAID
+  PAID
+}
+
+// অর্ডার কে দিয়েছে — গ্রাহক website থেকে, নাকি admin নিজে (ফোনে/অফিসে নেওয়া অর্ডার)
+enum OrderSource {
+  CUSTOMER
+  ADMIN
+}
+
+model ClassifiedOrder {
+  id          String @id @default(auto()) @map("_id") @db.ObjectId
+  orderNumber String @unique // e.g. CA-261122-7K3P
+
+  // পত্রিকা + দামের snapshot — পরে পত্রিকার দাম বদলালেও এই অর্ডারের দাম বদলাবে না
+  newspaperId    String    @db.ObjectId
+  newspaper      Newspaper @relation(fields: [newspaperId], references: [id])
+  newspaperName  String
+  baseWords      Int
+  basePrice      Float
+  extraWordPrice Float
+  vatPercent     Float?
+
+  adTitle       String // Sample Ads-এর শিরোনাম, যেমন "বাড়ি ভাড়া"
+  adText        String
+  wordCount     Int
+  subtotal      Float
+  vatAmount     Float
+  totalAmount   Float // ভ্যাটসহ, উপরের দিকে পূর্ণ টাকা (admin কাস্টম দিলে সেটা)
+  isCustomPrice Boolean @default(false) // admin নিজে মূল্য ঠিক করেছে
+
+  // গ্রাহক
+  name         String?
+  organization String?
+  phone        String
+  email        String?
+  publishDate  DateTime?
+
+  // সংযুক্ত ফাইল (pdf / ছবি / doc)
+  fileUrl          String?
+  filePublicId     String?
+  fileName         String?
+  fileMimeType     String?
+  fileResourceType String? // cloudinary: image / raw
+
+  // Recycle Bin — ফাইল মুছলে আগে এখানে থাকে, ৭ দিন পর স্থায়ীভাবে মুছে যায় (অর্ডারের বাকি তথ্য থাকে)
+  fileDeletedAt     DateTime?
+  fileDeletedByName String?
+  filePurgedAt      DateTime? // স্থায়ীভাবে মুছে ফেলার সময় (fileName রেকর্ড হিসেবে থাকে)
+
+  status             ClassifiedOrderStatus @default(NEW)
+  paymentStatus      PaymentStatus         @default(UNPAID)
+  bkashTrxId         String? // গ্রাহকের দেওয়া বিকাশ Transaction ID
+  paymentSubmittedAt DateTime?
+  paidAt             DateTime?
+  adminNote          String?
+  dueAlertMonths     Int? // বাকির notification শেষ কত মাসের জন্য দেওয়া হয়েছে
+
+  source        OrderSource @default(CUSTOMER)
+  createdById   String?     @db.ObjectId // admin অর্ডার হলে কোন staff দিয়েছে
+  createdByName String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status])
+  @@index([paymentStatus])
+  @@index([phone])
+  @@index([newspaperId])
+  @@index([createdAt])
+  @@index([source])
+  @@index([fileDeletedAt])
+  @@map("classified_orders")
+}
+
+// ---------------- Business Order (অফিস/staff-এর নেওয়া অর্ডারের খাতা) ----------------
+// কোড আর collection-এর নাম আগের মতো "AdOrder"/"ad_orders" রাখা হয়েছে, যাতে পুরোনো ডেটা আর role-এর permission ঠিক থাকে।
+
+// Admin-এর তৈরি করা ভাগ — যেমন Highcourt, Bank। Business Order-এর নিচে submenu হয়ে দেখায়।
+model BusinessModule {
+  id        String    @id @default(auto()) @map("_id") @db.ObjectId
+  name      String    @unique
+  sortOrder Int       @default(0) // ক্রম — ছোট সংখ্যা menu-তে আগে
+  isActive  Boolean   @default(true) // false = লুকানো (menu-তে দেখায় না, পুরোনো অর্ডার থাকে)
+  orders    AdOrder[]
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  @@index([isActive, sortOrder])
+  @@map("business_modules")
+}
+
+enum AdOrderStatus {
+  NEW // নতুন
+  CONFIRMED // নিশ্চিত
+  PROCESSING // প্রক্রিয়াধীন
+  PUBLISHED // প্রকাশিত
+  NEWSPAPER_DELIVERED // পত্রিকা ডেলিভারি
+  BILL_DELIVERED // বিল ডেলিভারি
+  PAYMENT_DONE // পেমেন্ট সম্পন্ন — বাকি ০ হলে নিজে বসে
+  CANCELLED // বাতিল
+}
+
+// পত্রিকাকে (publisher) টাকা দেওয়া হয়েছে কিনা — অফিসের ভেতরের হিসাব
+enum PublisherPayStatus {
+  DUE // বাকি
+  PAID // পরিশোধিত
+}
+
+// Business order-এর এক একটা পত্রিকা (একটা অর্ডারে একাধিক)
+type AdOrderItem {
+  newspaperId      String              @db.ObjectId
+  newspaperName    String
+  size             String
+  publishDate      DateTime
+  amount           Float? // ঐচ্ছিক
+  publisherPayment PublisherPayStatus? // ঐচ্ছিক
+}
+
+// মোট ও পরিশোধিত টাকা থেকে নিজে হিসাব হয় (filter-এর জন্য সংরক্ষিত)
+enum AdPaymentStatus {
+  PAID // পরিশোধিত
+  PARTIAL // আংশিক
+  DUE // বাকি
+}
+
+model AdOrder {
+  id           String   @id @default(auto()) @map("_id") @db.ObjectId
+  orderDate    DateTime // অর্ডারের তারিখ — খোঁজা / report-এ লাগে
+  matterNumber String? // Company matter number — ঐচ্ছিক; দিলে একই নম্বর দুবার নয় (service দেখে)
+
+  // কোন module-এর অর্ডার (Highcourt, Bank…) — পুরোনো অর্ডারে খালি থাকতে পারে, Edit করে বসানো যায়
+  moduleId   String?         @db.ObjectId
+  module     BusinessModule? @relation(fields: [moduleId], references: [id])
+  moduleName String? // module-এর নাম বদলালেও report-এ ঠিক নাম আসে
+
+  dueAlertMonths Int? // বাকির notification শেষ কত মাসের জন্য দেওয়া হয়েছে
+
+  // Staff bonus — "অর্ডার দিয়েছেন"-এ staff থাকলে। শতাংশ (মোট টাকার উপর) বা সরাসরি টাকা
+  bonusType       BonusType?
+  bonusValue      Float? // শতাংশ হলে %, নইলে টাকা
+  bonusAmount     Float? // হিসাব করা bonus (টাকা)
+  bonusPaidAmount Float? // staff-কে দেওয়া হয়েছে
+  bonusDueAmount  Float? // এখনো দেওয়া বাকি
+  bonusPayments   StaffBonusPayment[]
+
+  // পত্রিকাগুলো — প্রতিটার সাইজ, তারিখ, টাকা, publisher-এর পেমেন্ট
+  items         AdOrderItem[]
+  newspaperIds  String[]      @db.ObjectId // filter-এর জন্য (items থেকে)
+  // প্রথম পত্রিকা — পুরোনো অর্ডার আর relation-এর জন্য
+  newspaperId   String?       @db.ObjectId
+  newspaper     Newspaper?    @relation(fields: [newspaperId], references: [id])
+  newspaperName String // সব পত্রিকার নাম কমা দিয়ে — খোঁজা / তালিকার জন্য
+
+  size        String? // প্রথম পত্রিকার সাইজ (পুরোনো)
+  description String?
+  publishDate DateTime? // সবচেয়ে আগের প্রকাশের তারিখ
+
+  organization  String? // নতুন অর্ডারে বাধ্যতামূলক (validation)
+  address       String?
+  name          String?
+  phone         String
+
+  totalAmount   Float? // ঐচ্ছিক — খালি হলে পত্রিকার টাকার যোগফল, তাও না থাকলে "দাম ঠিক হয়নি"
+  paidAmount    Float           @default(0)
+  dueAmount     Float           @default(0) // = total − paid
+  paymentStatus AdPaymentStatus @default(DUE)
+
+  // Order given by
+  // PDF/print-এ কোন প্রতিষ্ঠানের প্যাড (Bill সেটিং-এর প্রতিষ্ঠান) — না থাকলে AdCity logo
+  billCompanyId    String? @db.ObjectId
+  // অর্ডার দিয়েছেন — Office (CEO…) অথবা একজন Staff, দুটো একসাথে না
+  givenByOffice    String?
+  givenByStaffId   String? @db.ObjectId
+  givenByStaffName String? // staff-এর নাম বদলালেও অর্ডারে তখনকার নাম থাকে
+  givenByNotes     String?
+
+  status AdOrderStatus @default(NEW)
+
+  createdById   String?  @db.ObjectId
+  createdByName String?
+  updatedByName String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([orderDate])
+  @@index([matterNumber])
+  @@index([status])
+  @@index([paymentStatus])
+  @@index([newspaperIds])
+  @@index([givenByStaffId])
+  @@index([phone])
+  @@index([moduleId, orderDate])
+  @@map("ad_orders")
+}
+
+// ---------------- Notification (উপরের 🔔) ----------------
+
+enum NotificationType {
+  BUSINESS_ORDER_NEW // নতুন Business Order
+  CLASSIFIED_ORDER_NEW // website / admin থেকে নতুন classified order
+  BUSINESS_ORDER_DUE // Business Order-এ ১, ২, ৩… মাস ধরে টাকা বাকি
+  CLASSIFIED_ORDER_DUE // classified order-এ ১, ২, ৩… মাস ধরে টাকা বাকি
+  DISPLAY_REQUEST_NEW // website থেকে ডিসপ্লে বিজ্ঞাপনের অনুরোধ
+}
+
+model Notification {
+  id         String           @id @default(auto()) @map("_id") @db.ObjectId
+  type       NotificationType
+  title      String // বাংলা (mix)
+  titleEn    String
+  link       String // চাপলে যে পাতায় যায় — অর্ডারের details
+  permission String // যার এই permission আছে সে-ই দেখে (SUPER_ADMIN সব)
+  refId      String?          @db.ObjectId // কোন অর্ডারের
+  dueMonths  Int? // বাকির notification হলে কত মাস
+  readByIds  String[]         @db.ObjectId // কোন কোন user পড়েছে
+  createdAt  DateTime         @default(now())
+
+  @@index([permission, createdAt])
+  @@index([createdAt])
+  @@map("notifications")
+}
+
+// ---------------- Staff bonus ----------------
+
+enum BonusType {
+  PERCENT // অর্ডারের মোট টাকার শতাংশ
+  FIXED // সরাসরি টাকা
+}
+
+// staff-কে bonus-এর টাকা দেওয়ার প্রতিটা লেনদেন (অর্ডার ধরে)
+model StaffBonusPayment {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  orderId       String   @db.ObjectId
+  order         AdOrder  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  staffId       String   @db.ObjectId
+  staffName     String
+  amount        Float
+  paidAt        DateTime // কবে দেওয়া হলো (ঢাকার দিনের শুরু)
+  note          String?
+  settleBatch   String? // "একসাথে শোধ" করলে একই batch
+  createdById   String?  @db.ObjectId
+  createdByName String?
+  createdAt     DateTime @default(now())
+
+  @@index([orderId])
+  @@index([staffId, paidAt])
+  @@map("staff_bonus_payments")
+}
+
+// ---------------- Office খরচ ----------------
+
+enum ExpenseFrequency {
+  DAILY // প্রতিদিন — যেমন নাস্তা
+  MONTHLY // প্রতি মাসে — যেমন ভাড়া, ইন্টারনেট
+  OTHER // মাঝে মাঝে
+}
+
+// খরচের ধরন — উপরের "এক চাপে যোগ" বোতামগুলো এখান থেকে আসে
+model ExpenseCategory {
+  id            String           @id @default(auto()) @map("_id") @db.ObjectId
+  name          String           @unique
+  icon          String? // একটা emoji, যেমন ☕
+  defaultAmount Float? // আগে থেকে বসানো টাকা
+  frequency     ExpenseFrequency @default(OTHER)
+  sortOrder     Int              @default(0)
+  isActive      Boolean          @default(true)
+  expenses      Expense[]
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+
+  @@index([isActive, sortOrder])
+  @@map("expense_categories")
+}
+
+model Expense {
+  id            String          @id @default(auto()) @map("_id") @db.ObjectId
+  date          DateTime // ঢাকার দিনের শুরু
+  categoryId    String          @db.ObjectId
+  category      ExpenseCategory @relation(fields: [categoryId], references: [id])
+  categoryName  String // ধরনের নাম বদলালেও পুরোনো হিসাবে ঠিক নাম
+  amount        Float
+  note          String?
+  createdById   String?         @db.ObjectId
+  createdByName String?
+  updatedByName String?
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+
+  @@index([date])
+  @@index([categoryId, date])
+  @@map("expenses")
+}
+
+// ---------------- বেতন ----------------
+
+// কর্মচারী — Staff (login আছে) অথবা login ছাড়া (পিয়ন, ক্লিনার)
+model Employee {
+  id          String          @id @default(auto()) @map("_id") @db.ObjectId
+  name        String
+  phone       String?
+  designation String? // পদ
+  userId      String?         @db.ObjectId // Staff হলে তার account
+  basicSalary Float // মাসিক মূল বেতন
+  isActive    Boolean         @default(true)
+  advances    SalaryAdvance[]
+  records     SalaryRecord[]
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+
+  @@index([isActive])
+  @@index([userId])
+  @@map("employees")
+}
+
+// advance — পরে বেতন থেকে কাটা হয়
+model SalaryAdvance {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  employeeId    String   @db.ObjectId
+  employee      Employee @relation(fields: [employeeId], references: [id])
+  amount        Float
+  date          DateTime
+  note          String?
+  createdByName String?
+  createdAt     DateTime @default(now())
+
+  @@index([employeeId, date])
+  @@map("salary_advances")
+}
+
+// এক কর্মচারীর এক মাসের বেতন — "পাবে" = মূল + অন্যান্য যোগ − অন্যান্য কাটা − advance কাটা
+model SalaryRecord {
+  id              String          @id @default(auto()) @map("_id") @db.ObjectId
+  employeeId      String          @db.ObjectId
+  employee        Employee        @relation(fields: [employeeId], references: [id])
+  employeeName    String
+  month           String // "2026-11"
+  baseSalary      Float
+  extraAmount     Float           @default(0) // overtime ইত্যাদি
+  deductionAmount Float           @default(0) // ছুটি ইত্যাদির জন্য কাটা
+  advanceDeducted Float           @default(0)
+  payableAmount   Float
+  paidAmount      Float           @default(0)
+  dueAmount       Float
+  paymentStatus   AdPaymentStatus @default(DUE)
+  note            String?
+  payments        SalaryPayment[]
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  @@unique([employeeId, month])
+  @@index([month])
+  @@map("salary_records")
+}
+
+model SalaryPayment {
+  id            String       @id @default(auto()) @map("_id") @db.ObjectId
+  recordId      String       @db.ObjectId
+  record        SalaryRecord @relation(fields: [recordId], references: [id], onDelete: Cascade)
+  employeeId    String       @db.ObjectId
+  month         String
+  amount        Float
+  date          DateTime
+  note          String?
+  createdByName String?
+  createdAt     DateTime     @default(now())
+
+  @@index([recordId])
+  @@index([month])
+  @@map("salary_payments")
+}
+
+// ---------------- Website (home-এর Our Clients, FAQ, About) ----------------
+
+model ClientLogo {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  name          String
+  imageUrl      String
+  imagePublicId String
+  website       String?
+  sortOrder     Int      @default(0)
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([isActive, sortOrder])
+  @@map("client_logos")
+}
+
+model Faq {
+  id         String   @id @default(auto()) @map("_id") @db.ObjectId
+  question   String
+  questionEn String?
+  answer     String
+  answerEn   String?
+  sortOrder  Int      @default(0)
+  isActive   Boolean  @default(true)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([isActive, sortOrder])
+  @@map("faqs")
+}
+
+// key-value — যেমন "about" (About পাতার লেখা আর যোগাযোগ)
+model SiteSetting {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  key           String   @unique
+  value         Json
+  updatedByName String?
+  updatedAt     DateTime @updatedAt
+
+  @@map("site_settings")
+}
+
+// ---------------- ডিসপ্লে বিজ্ঞাপনের অনুরোধ (website-এর ফর্ম) ----------------
+
+enum DisplayRequestStatus {
+  NEW // নতুন
+  CONTACTED // যোগাযোগ হয়েছে
+  CONFIRMED // নিশ্চিত
+  CANCELLED // বাতিল
+}
+
+// ডিসপ্লে অর্ডারের একেকটা পত্রিকা
+type DisplayItem {
+  newspaperId   String?   @db.ObjectId
+  newspaperName String
+  size          String?
+  publishDate   DateTime?
+}
+
+// ওয়েবসাইটের "ডিসপ্লে অর্ডার" — Business Order থেকে আলাদা
+model DisplayAdRequest {
+  id            String        @id @default(auto()) @map("_id") @db.ObjectId
+  requestNumber String        @unique // DA-261215-K7P2
+  name          String?
+  organization  String?
+  phone         String
+  email         String? // পুরোনো
+  address       String?
+  items         DisplayItem[]
+  newspaperIds  String[]      @db.ObjectId // filter-এর জন্য
+  newspaperName String? // সব পত্রিকার নাম কমা দিয়ে — খোঁজা / তালিকার জন্য
+  // পুরোনো এক-পত্রিকার রেকর্ড (চালু হলে items-এ নেওয়া হয়)
+  newspaperId   String?       @db.ObjectId
+  publishDate   DateTime?
+  size          String?
+  message       String?
+
+  // ডিজাইন ফাইল (ঐচ্ছিক) — Cloudinary, admin signed link দিয়ে খোলে
+  fileUrl          String?
+  filePublicId     String?
+  fileName         String?
+  fileMimeType     String?
+  fileResourceType String?
+
+  status        DisplayRequestStatus @default(NEW)
+  adminNote     String?
+  updatedByName String?
+  createdAt     DateTime             @default(now())
+  updatedAt     DateTime             @updatedAt
+
+  @@index([status])
+  @@index([createdAt])
+  @@map("display_ad_requests")
+}
+
+// ---------------- আমাদের বিশেষ মুহূর্ত ----------------
+
+model SpecialMoment {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  title         String
+  titleEn       String?
+  date          DateTime
+  description   String
+  descriptionEn String?
+  imageUrl      String
+  imagePublicId String
+  sortOrder     Int      @default(0)
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([isActive, sortOrder])
+  @@map("special_moments")
+}
+
+// ================= Bill =================
+
+model BillCaption {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  name      String   @unique // Auction Notice, Tender Notice…
+  sortOrder Int      @default(0)
+  createdAt DateTime @default(now())
+
+  @@map("bill_captions")
+}
+
+model BillPage {
+  id        String     @id @default(auto()) @map("_id") @db.ObjectId
+  name      String     @unique // Front, Back, Inner…
+  sortOrder Int        @default(0)
+  rates     BillRate[]
+  createdAt DateTime   @default(now())
+
+  @@map("bill_pages")
+}
+
+// পত্রিকা × পাতা — প্রতি কলাম-ইঞ্চির রেট
+model BillRate {
+  id          String    @id @default(auto()) @map("_id") @db.ObjectId
+  newspaperId String    @db.ObjectId
+  newspaper   Newspaper @relation(fields: [newspaperId], references: [id], onDelete: Cascade)
+  pageId      String    @db.ObjectId
+  page        BillPage  @relation(fields: [pageId], references: [id], onDelete: Cascade)
+  bwRate      Float?
+  colorRate   Float?
+
+  @@unique([newspaperId, pageId])
+  @@map("bill_rates")
+}
+
+// কার নামে bill — Biplob Advertising (BA), AdCity (AC)…
+model BillCompany {
+  id               String   @id @default(auto()) @map("_id") @db.ObjectId
+  name             String
+  prefix           String   @unique
+  tin              String?
+  bin              String?
+  banks            BankAccount[] // একাধিক ব্যাংক — bill লেখার সময় কোনটা ছাপা হবে বাছাই
+  // পুরোনো এক-ব্যাংক (চালু হলে banks-এ নেওয়া হয়)
+  accountNo        String?
+  bankName         String?
+  branch           String?
+  // প্যাড — ছবি (PDF দিলে UI ছবিতে বদলে পাঠায়), উপরে/নিচে কত mm ফাঁকা
+  padImageUrl      String?
+  padImagePublicId String?
+  padTopMm         Float    @default(40)
+  padBottomMm      Float    @default(30)
+  sortOrder        Int      @default(0)
+  isActive         Boolean  @default(true)
+  bills            Bill[]
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@map("bill_companies")
+}
+
+type BankAccount {
+  id        String
+  accountNo String?
+  bankName  String
+  branch    String?
+}
+
+// bill-এ ছাপা ব্যাংক (তখনকার কপি)
+type BillBank {
+  accountNo String?
+  bankName  String
+  branch    String?
+}
+
+// প্রতিষ্ঠান × সাল — পরের ক্রম (একসাথে দুজন bill বানালেও আলাদা নম্বর)
+model BillCounter {
+  id        String @id @default(auto()) @map("_id") @db.ObjectId
+  companyId String @db.ObjectId
+  year      Int
+  seq       Int    @default(0)
+
+  @@unique([companyId, year])
+  @@map("bill_counters")
+}
+
+type BillItem {
+  newspaperId     String?
+  newspaperName   String
+  publishDate     String // যেমন লেখা — "13.12.2026"
+  caption         String?
+  page            String?
+  color           String? // "BW" | "COLOR"
+  inches          Float
+  columns         Float
+  rate            Float
+  total           Float
+  discountPercent Float
+  discountAmount  Float
+  net             Float
+}
+
+model Bill {
+  id            String      @id @default(auto()) @map("_id") @db.ObjectId
+  billNumber    String      @unique // BA-01/27
+  companyId     String      @db.ObjectId
+  company       BillCompany @relation(fields: [companyId], references: [id])
+  billDate      DateTime
+  orderNumber   String? // ঐচ্ছিক — কোন অর্ডারের bill (খোঁজার জন্য)
+  banks         BillBank[]
+  searchText    String      @default("") // client/organization-এর সাধারণ লেখা — খোঁজার জন্য
+  // লেখা সাজানো (মোটা/বাঁকা…) — server-এ পরিষ্কার করা HTML
+  clientName    String
+  advertiser    String?
+  organization  String?
+  contactInfo   String?
+  items         BillItem[]
+  subtotal      Float // ছাড়ের পরে, VAT ছাড়া
+  vatEnabled    Boolean
+  vatPercent    Float
+  vatAmount     Float
+  totalAmount   Float // subtotal + VAT
+  aitEnabled    Boolean
+  aitPercent    Float
+  aitAmount     Float
+  payableAmount Float // subtotal − AIT
+  createdById   String?     @db.ObjectId
+  createdByName String?
+  updatedByName String?
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+
+  @@index([companyId])
+  @@index([billDate])
+  @@index([orderNumber])
+  @@map("bills")
+}
